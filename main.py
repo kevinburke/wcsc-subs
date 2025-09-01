@@ -23,7 +23,9 @@ def create_substitution_model(
     min_gap_from_period_edge: float = 1.5,  # 90 seconds = 1.5 minutes
     max_consecutive_bench_time: float = 10.0,  # Maximum minutes on bench in a row
     max_subs_per_break: int = 3,  # Maximum substitutions at one break
-    playing_time_tolerance: float = 2.0,  # +/- minutes from target playing time
+    playing_time_tolerance: float = 0.25,  # +/- minutes from target playing time
+    min_on_field_minutes: float = 1.5,      # minimum stint on field
+    max_time_without_sub_minutes: float = 3.5,  # max gap between sub breaks
 ) -> Tuple[cp_model.CpModel, Dict]:
     """
     Create OR-Tools CP-SAT model for soccer substitution optimization.
@@ -35,6 +37,8 @@ def create_substitution_model(
     quarter_minutes_per_period = int(minutes_per_period * 4)
     total_quarter_minutes = num_periods * quarter_minutes_per_period
     min_gap_quarter_minutes = int(min_gap_from_period_edge * 4)
+    min_on_field_qm = int(min_on_field_minutes * 4)
+    max_no_sub_qm = int(max_time_without_sub_minutes * 4)
     max_bench_quarter_minutes = int(max_consecutive_bench_time * 4)
     tolerance_quarter_minutes = int(playing_time_tolerance * 4)
 
@@ -112,6 +116,10 @@ def create_substitution_model(
             sum(player_subbed_out[p, t] for p in range(num_players))
         )
 
+        # If a "sub break" is flagged, at least one actual player change must happen
+        model.Add(sum(player_subbed_in[p, t] for p in range(num_players)) >= sub_happens[t])
+
+
     # 4. Continuity constraint - if no sub happens, lineup stays the same
     for t in range(1, total_quarter_minutes):
         if t in allowed_sub_times:
@@ -127,6 +135,56 @@ def create_substitution_model(
             # No subs allowed at this time, so lineup must stay the same
             for p in range(num_players):
                 model.Add(player_playing[p, t] == player_playing[p, t-1])
+
+    # 4b. Minimum on-field stint length
+    # (i) "sub-in -> cannot sub-out within min_on_field"
+    if min_on_field_qm > 0:
+        for p in range(num_players):
+            for t in allowed_sub_times:
+                # For any sub-in within the last min_on_field_qm before t, forbid sub-out at t
+                # i.e., not (out@t and in@s) for any s with 0 < t-s < min_on_field_qm
+                for s in allowed_sub_times:
+                    if s < t and (t - s) < min_on_field_qm:
+                        model.AddBoolOr([player_subbed_out[p, t].Not(), player_subbed_in[p, s].Not()])
+
+        # (ii) "period start -> first affecting sub" must respect min_on_field for starters
+        # If a player is on the field at the start of a period, they cannot be subbed out
+        # during the first min_on_field_qm of that period unless they were subbed IN earlier in that period
+        # (which is impossible before the first allowed sub time, but we code it generally).
+        for period in range(num_periods):
+            S = period * quarter_minutes_per_period
+            period_end = (period + 1) * quarter_minutes_per_period
+            early_t = [t for t in allowed_sub_times if S < t < min(S + min_on_field_qm, period_end)]
+            for t in early_t:
+                prev_in_times = [s for s in allowed_sub_times if S < s < t]
+                for p in range(num_players):
+                    if prev_in_times:
+                        # If out at t, there must have been an in for this player earlier in this period
+                        model.AddBoolOr([player_subbed_out[p, t].Not()] +
+                                        [player_subbed_in[p, s] for s in prev_in_times])
+                    else:
+                        # No allowed earlier sub-in in this period; then nobody can be subbed OUT at t
+                        # if they were a starter for this period. Enforce by forbidding sub-out at t outright.
+                        model.Add(player_subbed_out[p, t] == 0)
+
+    # 4c. Maximum time without a substitution break (team-level)
+    # Enforce: in every inclusive window of length max_no_sub_qm within a period, at least one sub happens.
+    if max_no_sub_qm > 0:
+        for period in range(num_periods):
+            S = period * quarter_minutes_per_period
+            period_end = (period + 1) * quarter_minutes_per_period
+            last_start = period_end - max_no_sub_qm
+            # Slide the window by quarter-minute; inclusive end to allow a single break at the midpoint
+            for start in range(S, max(S, last_start) + 1):
+                end_inclusive = min(start + max_no_sub_qm, period_end)
+                window_times = [t for t in allowed_sub_times if start <= t <= end_inclusive]
+                if window_times:
+                    model.Add(sum(sub_happens[t] for t in window_times) >= 1)
+                # If the window contains no allowed sub times (can happen if max_no_sub_qm < min_gap),
+                # we skip adding a constraint because the schedule physically cannot place a break there.
+                # This will naturally make the instance infeasible if the user chooses contradictory params
+                # and other windows don't allow satisfying the constraint.
+
 
     # 5. Maximum consecutive bench time constraint
     for p in range(num_players):
@@ -167,6 +225,8 @@ def create_substitution_model(
         'num_periods': num_periods,
         'players_on_field': players_on_field,
         'minutes_per_period': minutes_per_period,  # Keep original for display
+        'min_on_field_minutes': min_on_field_minutes,
+        'max_time_without_sub_minutes': max_time_without_sub_minutes,
     }
 
     return model, variables
@@ -224,6 +284,8 @@ def solve_and_print_schedule(
     print(f"  • {num_players} players total, {players_on_field} on field")
     print(f"  • {num_periods} periods × {minutes_per_period} minutes = {total_minutes} minutes total")
     print(f"  • Target: ~{(players_on_field * total_minutes) / num_players:.2f} minutes per player")
+    print(f"  • Min on-field stint: {variables['min_on_field_minutes']:.2f} min")
+    print(f"  • Max gap w/o sub: {variables['max_time_without_sub_minutes']:.2f} min")
 
     # Find and print substitution events
     print(f"\n📋 SUBSTITUTION BREAKS:")
@@ -347,10 +409,15 @@ def main():
                        help='Maximum consecutive minutes on bench')
     parser.add_argument('--max-subs', type=int, default=3,
                        help='Maximum substitutions per break')
-    parser.add_argument('--tolerance', type=float, default=0.75,
+    parser.add_argument('--tolerance', type=float, default=0.25,
                        help='Playing time tolerance (+/- minutes from target, supports quarter-minute intervals like 0.25, 0.5, 0.75)')
     parser.add_argument('--time-limit', type=int, default=10,
                        help='Solver time limit in seconds')
+    parser.add_argument('--min-on-field', type=float, default=1.5,
+                       help='Minimum minutes a player must stay on the field after starting a period or being subbed in')
+    parser.add_argument('--max-no-sub', type=float, default=3.5,
+                       help='Maximum minutes without any substitution break (per period). '
+                            'To allow exactly one break in a 7-min period, use 3.5.')
 
     args = parser.parse_args()
 
@@ -364,6 +431,8 @@ def main():
         max_consecutive_bench_time=args.max_bench,
         max_subs_per_break=args.max_subs,
         playing_time_tolerance=args.tolerance,
+        min_on_field_minutes=args.min_on_field,
+        max_time_without_sub_minutes=args.max_no_sub,
     )
 
     print(f"Solving (time limit: {args.time_limit} seconds)...")
