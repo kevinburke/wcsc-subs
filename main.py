@@ -43,17 +43,24 @@ def create_substitution_model(
     tolerance_quarter_minutes = int(playing_time_tolerance * 4)
 
     # Time points where substitutions can happen (excluding near period boundaries)
-    allowed_sub_times = []
+    allowed_sub_times_set = set()
     for period in range(num_periods):
         period_start = period * quarter_minutes_per_period
         period_end = (period + 1) * quarter_minutes_per_period
+
+        # Allow a substitution exactly at the period break (start of periods 2..N)
+        if period > 0:
+            allowed_sub_times_set.add(period_start)
 
         # Add time points within the period, avoiding edges
         for quarter_minute in range(period_start, period_end):
             # Check if far enough from period boundaries
             if (quarter_minute - period_start >= min_gap_quarter_minutes and
                 period_end - quarter_minute > min_gap_quarter_minutes):
-                allowed_sub_times.append(quarter_minute)
+                allowed_sub_times_set.add(quarter_minute)
+
+    allowed_sub_times = sorted(allowed_sub_times_set)
+
 
     # Decision variables
 
@@ -68,6 +75,12 @@ def create_substitution_model(
     for t in allowed_sub_times:
         sub_happens[t] = model.NewBoolVar(f'sub_at_{t}')
 
+    # bench_before[p,t] = 1 if p was on bench just before break t (i.e., at t-1)
+    bench_before = {}
+    for p in range(num_players):
+        for t in allowed_sub_times:
+            bench_before[p, t] = model.NewBoolVar(f'bench_before_p{p}_t{t}')
+
     # player_subbed_in[p][t] = 1 if player p is subbed in at time t
     player_subbed_in = {}
     # player_subbed_out[p][t] = 1 if player p is subbed out at time t
@@ -77,11 +90,23 @@ def create_substitution_model(
             player_subbed_in[p, t] = model.NewBoolVar(f'player_{p}_in_at_{t}')
             player_subbed_out[p, t] = model.NewBoolVar(f'player_{p}_out_at_{t}')
 
+    # left_out[p,t] = 1 if p was bench before t, and a break happens at t, and p is not subbed in at t
+    left_out = {}
+    for p in range(num_players):
+        for t in allowed_sub_times:
+            left_out[p, t] = model.NewBoolVar(f'left_out_p{p}_t{t}')
+
     # Constraints
 
     # 1. Exactly players_on_field players must be playing at each quarter-minute
     for t in range(total_quarter_minutes):
         model.Add(sum(player_playing[p, t] for p in range(num_players)) == players_on_field)
+
+    # 1b. Define bench_before at breaks: bench_before + playing_at_(t-1) = 1
+    for p in range(num_players):
+        for t in allowed_sub_times:
+            # t >= 1 always holds here because period starts are >= quarter_minutes_per_period
+            model.Add(bench_before[p, t] + player_playing[p, t-1] == 1)
 
     # 2. Link substitutions to playing status changes
     for p in range(num_players):
@@ -118,6 +143,18 @@ def create_substitution_model(
 
         # If a "sub break" is flagged, at least one actual player change must happen
         model.Add(sum(player_subbed_in[p, t] for p in range(num_players)) >= sub_happens[t])
+
+        # Prevent phantom breaks
+        model.Add(sum(player_subbed_in[p, t] for p in range(num_players)) >= sub_happens[t])
+
+
+    # 3b. Define "left_out" at active breaks: left_out ↔ (bench_before ∧ sub_happens ∧ ¬sub_in)
+    for p in range(num_players):
+        for t in allowed_sub_times:
+            model.AddImplication(left_out[p, t], bench_before[p, t])
+            model.AddImplication(left_out[p, t], sub_happens[t])
+            model.AddImplication(left_out[p, t], player_subbed_in[p, t].Not())
+            model.Add(left_out[p, t] == 1).OnlyEnforceIf([bench_before[p, t], sub_happens[t], player_subbed_in[p, t].Not()])
 
 
     # 4. Continuity constraint - if no sub happens, lineup stays the same
@@ -157,6 +194,8 @@ def create_substitution_model(
             early_t = [t for t in allowed_sub_times if S < t < min(S + min_on_field_qm, period_end)]
             for t in early_t:
                 prev_in_times = [s for s in allowed_sub_times if S < s < t]
+                # Include the period break itself (s == S) in case a player was subbed IN at the period start.
+                prev_in_times = [s for s in allowed_sub_times if S <= s < t]
                 for p in range(num_players):
                     if prev_in_times:
                         # If out at t, there must have been an in for this player earlier in this period
@@ -184,6 +223,35 @@ def create_substitution_model(
                 # we skip adding a constraint because the schedule physically cannot place a break there.
                 # This will naturally make the instance infeasible if the user chooses contradictory params
                 # and other windows don't allow satisfying the constraint.
+
+    # 4d. BENCH FAIRNESS across consecutive active breaks:
+    # If a player was "left_out" at the last active break, they MUST be subbed in at the next active break.
+    if len(allowed_sub_times) >= 2:
+        # Build a running state over the ordered candidate breaks.
+        break_points = allowed_sub_times  # alias for clarity
+        last_left_out = {}
+        for p in range(num_players):
+            for i, bp in enumerate(break_points):
+                last_left_out[p, i] = model.NewBoolVar(f'last_left_out_p{p}_i{i}')
+                if i == 0:
+                    # If first break is active, state = left_out at this break; else 0 (no previous active break)
+                    model.Add(last_left_out[p, i] == left_out[p, bp]).OnlyEnforceIf(sub_happens[bp])
+                    model.Add(last_left_out[p, i] == 0).OnlyEnforceIf(sub_happens[bp].Not())
+                else:
+                    # If this break isn't active, carry state forward
+                    model.Add(last_left_out[p, i] == last_left_out[p, i-1]).OnlyEnforceIf(sub_happens[bp].Not())
+                    # If it is active, refresh from left_out at this break
+                    model.Add(last_left_out[p, i] == left_out[p, bp]).OnlyEnforceIf(sub_happens[bp])
+
+        # Enforce "must come in next time" for each consecutive candidate break
+        for p in range(num_players):
+            for i, bp in enumerate(break_points):
+                if i == 0:
+                    continue
+                # If this break is ACTIVE and previous ACTIVE break left p out,
+                # then p must be subbed in now.
+                model.Add(player_subbed_in[p, bp] == 1).OnlyEnforceIf([sub_happens[bp], last_left_out[p, i-1]])
+
 
 
     # 5. Maximum consecutive bench time constraint
@@ -291,6 +359,8 @@ def solve_and_print_schedule(
     print(f"\n📋 SUBSTITUTION BREAKS:")
     print("-" * 40)
 
+    bench_before = variables.get('bench_before', {})
+    left_out = variables.get('left_out', {})
     sub_count = 0
     for t in variables['allowed_sub_times']:
         if solver.Value(variables['sub_happens'][t]):
