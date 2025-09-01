@@ -63,6 +63,17 @@ def create_substitution_model(
 
     allowed_sub_times = sorted(allowed_sub_times_set)
 
+    # Separate period breaks from in-period substitution times for objective function
+    period_breaks = set()
+    in_period_sub_times = set()
+
+    for period in range(num_periods):
+        period_start = period * quarter_minutes_per_period
+        if period > 0 and period_start in allowed_sub_times_set:
+            period_breaks.add(period_start)
+
+    in_period_sub_times = allowed_sub_times_set - period_breaks
+
     # Decision variables
 
     # player_playing[p][t] = 1 if player p is playing at quarter-minute t
@@ -336,8 +347,8 @@ def create_substitution_model(
         model.Add(player_total_quarter_minutes[p] >= min_quarter_minutes)
         model.Add(player_total_quarter_minutes[p] <= max_quarter_minutes)
 
-    # Objective: Minimize number of substitution breaks
-    model.Minimize(sum(sub_happens[t] for t in allowed_sub_times))
+    # Objective: Minimize number of in-period substitution breaks (period breaks are "free")
+    model.Minimize(sum(sub_happens[t] for t in in_period_sub_times))
 
     # Store variables for solution extraction
     variables = {
@@ -355,6 +366,8 @@ def create_substitution_model(
         "minutes_per_period": minutes_per_period,  # Keep original for display
         "min_on_field_minutes": min_on_field_minutes,
         "max_time_without_sub_minutes": max_time_without_sub_minutes,
+        "period_breaks": period_breaks,
+        "in_period_sub_times": in_period_sub_times,
     }
 
     return model, variables
@@ -425,10 +438,20 @@ def solve_and_print_schedule(
 
     bench_before = variables.get("bench_before", {})
     left_out = variables.get("left_out", {})
+    period_breaks = variables.get("period_breaks", set())
+    in_period_sub_times = variables.get("in_period_sub_times", set())
+
     sub_count = 0
+    period_break_count = 0
+    in_period_break_count = 0
+
     for t in variables["allowed_sub_times"]:
         if solver.Value(variables["sub_happens"][t]):
             sub_count += 1
+            if t in period_breaks:
+                period_break_count += 1
+            else:
+                in_period_break_count += 1
             period = (t // quarter_minutes_per_period) + 1
             quarter_minute_in_period = t % quarter_minutes_per_period
             time_display = quarter_minutes_to_display(quarter_minute_in_period)
@@ -523,7 +546,10 @@ def solve_and_print_schedule(
 
     print(f"\n📈 SUMMARY:")
     print("-" * 40)
-    print(f"  • Substitution breaks: {sub_count}")
+    print(f"  • In-period breaks (minimized): {in_period_break_count}")
+    if period_break_count > 0:
+        print(f"  • Period break subs (free): {period_break_count}")
+    print(f"  • Total substitution breaks: {sub_count}")
     print(
         f"  • Playing time range: {min(playing_times):.2f}-{max(playing_times):.2f} minutes"
     )
