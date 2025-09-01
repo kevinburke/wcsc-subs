@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""
+Soccer Substitution Optimizer using Google OR-Tools CP-SAT Solver
+
+This script finds an optimal substitution schedule that:
+- Gives each player roughly equal playing time
+- Minimizes the number of substitution breaks
+- Avoids substitutions near the start/end of periods
+- Ensures no player sits out for too long continuously
+"""
+
+from ortools.sat.python import cp_model
+import numpy as np
+from typing import List, Tuple, Dict
+import argparse
+
+
+def create_substitution_model(
+    num_players: int = 7,
+    players_on_field: int = 3,
+    num_periods: int = 3,
+    minutes_per_period: float = 7.0,
+    min_gap_from_period_edge: float = 1.5,  # 90 seconds = 1.5 minutes
+    max_consecutive_bench_time: float = 10.0,  # Maximum minutes on bench in a row
+    max_subs_per_break: int = 3,  # Maximum substitutions at one break
+    playing_time_tolerance: float = 2.0,  # +/- minutes from target playing time
+) -> Tuple[cp_model.CpModel, Dict]:
+    """
+    Create OR-Tools CP-SAT model for soccer substitution optimization.
+    """
+    model = cp_model.CpModel()
+
+    # Convert minutes to quarter-minute intervals (15-second increments)
+    # All time calculations will be in quarter-minute units internally
+    quarter_minutes_per_period = int(minutes_per_period * 4)
+    total_quarter_minutes = num_periods * quarter_minutes_per_period
+    min_gap_quarter_minutes = int(min_gap_from_period_edge * 4)
+    max_bench_quarter_minutes = int(max_consecutive_bench_time * 4)
+    tolerance_quarter_minutes = int(playing_time_tolerance * 4)
+
+    # Time points where substitutions can happen (excluding near period boundaries)
+    allowed_sub_times = []
+    for period in range(num_periods):
+        period_start = period * quarter_minutes_per_period
+        period_end = (period + 1) * quarter_minutes_per_period
+
+        # Add time points within the period, avoiding edges
+        for quarter_minute in range(period_start, period_end):
+            # Check if far enough from period boundaries
+            if (quarter_minute - period_start >= min_gap_quarter_minutes and
+                period_end - quarter_minute > min_gap_quarter_minutes):
+                allowed_sub_times.append(quarter_minute)
+
+    # Decision variables
+
+    # player_playing[p][t] = 1 if player p is playing at quarter-minute t
+    player_playing = {}
+    for p in range(num_players):
+        for t in range(total_quarter_minutes):
+            player_playing[p, t] = model.NewBoolVar(f'player_{p}_quarter_minute_{t}')
+
+    # sub_happens[t] = 1 if substitution happens at quarter-minute t
+    sub_happens = {}
+    for t in allowed_sub_times:
+        sub_happens[t] = model.NewBoolVar(f'sub_at_{t}')
+
+    # player_subbed_in[p][t] = 1 if player p is subbed in at time t
+    player_subbed_in = {}
+    # player_subbed_out[p][t] = 1 if player p is subbed out at time t
+    player_subbed_out = {}
+    for p in range(num_players):
+        for t in allowed_sub_times:
+            player_subbed_in[p, t] = model.NewBoolVar(f'player_{p}_in_at_{t}')
+            player_subbed_out[p, t] = model.NewBoolVar(f'player_{p}_out_at_{t}')
+
+    # Constraints
+
+    # 1. Exactly players_on_field players must be playing at each quarter-minute
+    for t in range(total_quarter_minutes):
+        model.Add(sum(player_playing[p, t] for p in range(num_players)) == players_on_field)
+
+    # 2. Link substitutions to playing status changes
+    for p in range(num_players):
+        for t in allowed_sub_times:
+            if t > 0:
+                # Player subbed in: not playing at t-1, playing at t
+                model.Add(player_playing[p, t] - player_playing[p, t-1] <= player_subbed_in[p, t])
+                model.Add(player_playing[p, t] - player_playing[p, t-1] >= -player_subbed_out[p, t])
+
+                # If subbed in, must be playing after and not before
+                model.AddImplication(player_subbed_in[p, t], player_playing[p, t])
+                model.AddImplication(player_subbed_in[p, t], player_playing[p, t-1].Not())
+
+                # If subbed out, must not be playing after and was playing before
+                model.AddImplication(player_subbed_out[p, t], player_playing[p, t].Not())
+                model.AddImplication(player_subbed_out[p, t], player_playing[p, t-1])
+
+    # 3. If any player is subbed, then a substitution happens
+    for t in allowed_sub_times:
+        # If any player subbed in or out, sub must happen
+        for p in range(num_players):
+            model.AddImplication(player_subbed_in[p, t], sub_happens[t])
+            model.AddImplication(player_subbed_out[p, t], sub_happens[t])
+
+        # Limit number of substitutions per break
+        model.Add(sum(player_subbed_in[p, t] for p in range(num_players)) <= max_subs_per_break)
+        model.Add(sum(player_subbed_out[p, t] for p in range(num_players)) <= max_subs_per_break)
+
+        # Number in must equal number out
+        model.Add(
+            sum(player_subbed_in[p, t] for p in range(num_players)) ==
+            sum(player_subbed_out[p, t] for p in range(num_players))
+        )
+
+    # 4. Continuity constraint - if no sub happens, lineup stays the same
+    for t in range(1, total_quarter_minutes):
+        if t in allowed_sub_times:
+            for p in range(num_players):
+                # If no sub happens and player wasn't subbed, status continues
+                no_personal_sub = model.NewBoolVar(f'no_personal_sub_{p}_{t}')
+                model.Add(player_subbed_in[p, t] + player_subbed_out[p, t] == 0).OnlyEnforceIf(no_personal_sub)
+                model.Add(player_subbed_in[p, t] + player_subbed_out[p, t] >= 1).OnlyEnforceIf(no_personal_sub.Not())
+
+                # If no personal sub, playing status continues
+                model.Add(player_playing[p, t] == player_playing[p, t-1]).OnlyEnforceIf(no_personal_sub)
+        else:
+            # No subs allowed at this time, so lineup must stay the same
+            for p in range(num_players):
+                model.Add(player_playing[p, t] == player_playing[p, t-1])
+
+    # 5. Maximum consecutive bench time constraint
+    for p in range(num_players):
+        for t in range(total_quarter_minutes - max_bench_quarter_minutes):
+            # At least one quarter-minute of playing in each window
+            model.Add(
+                sum(player_playing[p, t+i] for i in range(max_bench_quarter_minutes + 1)) >= 1
+            )
+
+    # 6. Calculate total playing time for each player (in quarter-minutes)
+    player_total_quarter_minutes = {}
+    for p in range(num_players):
+        player_total_quarter_minutes[p] = sum(player_playing[p, t] for t in range(total_quarter_minutes))
+
+    # 7. Fair playing time - minimize variance
+    target_quarter_minutes = (players_on_field * total_quarter_minutes) // num_players
+    min_quarter_minutes = target_quarter_minutes - tolerance_quarter_minutes
+    max_quarter_minutes = target_quarter_minutes + tolerance_quarter_minutes
+
+    for p in range(num_players):
+        model.Add(player_total_quarter_minutes[p] >= min_quarter_minutes)
+        model.Add(player_total_quarter_minutes[p] <= max_quarter_minutes)
+
+    # Objective: Minimize number of substitution breaks
+    model.Minimize(sum(sub_happens[t] for t in allowed_sub_times))
+
+    # Store variables for solution extraction
+    variables = {
+        'player_playing': player_playing,
+        'sub_happens': sub_happens,
+        'player_subbed_in': player_subbed_in,
+        'player_subbed_out': player_subbed_out,
+        'player_total_quarter_minutes': player_total_quarter_minutes,
+        'allowed_sub_times': allowed_sub_times,
+        'num_players': num_players,
+        'total_quarter_minutes': total_quarter_minutes,
+        'quarter_minutes_per_period': quarter_minutes_per_period,
+        'num_periods': num_periods,
+        'players_on_field': players_on_field,
+        'minutes_per_period': minutes_per_period,  # Keep original for display
+    }
+
+    return model, variables
+
+
+def quarter_minutes_to_display(quarter_minutes: int) -> str:
+    """Convert quarter-minutes to MM:SS display format."""
+    total_seconds = quarter_minutes * 15
+    minutes = total_seconds // 60
+    seconds = total_seconds % 60
+    return f"{minutes}:{seconds:02d}"
+
+
+def quarter_minutes_to_end_display(quarter_minutes: int) -> str:
+    """Convert quarter-minutes to MM:SS display format for segment end times."""
+    # For end times, we want to show the last second of that quarter-minute
+    total_seconds = quarter_minutes * 15 + 14  # Add 14 seconds to get to end of quarter-minute
+    minutes = total_seconds // 60
+    seconds = total_seconds % 60
+    return f"{minutes}:{seconds:02d}"
+
+
+def solve_and_print_schedule(
+    model: cp_model.CpModel,
+    variables: Dict,
+    time_limit_seconds: int = 10
+) -> bool:
+    """
+    Solve the model and print the substitution schedule.
+    """
+    solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = time_limit_seconds
+
+    status = solver.Solve(model)
+
+    if status not in [cp_model.OPTIMAL, cp_model.FEASIBLE]:
+        print(f"No solution found! Status: {solver.StatusName(status)}")
+        return False
+
+    # Extract solution
+    num_players = variables['num_players']
+    total_quarter_minutes = variables['total_quarter_minutes']
+    quarter_minutes_per_period = variables['quarter_minutes_per_period']
+    num_periods = variables['num_periods']
+    players_on_field = variables['players_on_field']
+    minutes_per_period = variables['minutes_per_period']
+
+    print("\n" + "="*60)
+    print("SOCCER SUBSTITUTION SCHEDULE")
+    print("="*60)
+
+    # Print parameters
+    total_minutes = total_quarter_minutes / 4
+    print(f"\nParameters:")
+    print(f"  • {num_players} players total, {players_on_field} on field")
+    print(f"  • {num_periods} periods × {minutes_per_period} minutes = {total_minutes} minutes total")
+    print(f"  • Target: ~{(players_on_field * total_minutes) / num_players:.2f} minutes per player")
+
+    # Find and print substitution events
+    print(f"\n📋 SUBSTITUTION BREAKS:")
+    print("-" * 40)
+
+    sub_count = 0
+    for t in variables['allowed_sub_times']:
+        if solver.Value(variables['sub_happens'][t]):
+            sub_count += 1
+            period = (t // quarter_minutes_per_period) + 1
+            quarter_minute_in_period = t % quarter_minutes_per_period
+            time_display = quarter_minutes_to_display(quarter_minute_in_period)
+            game_time_display = quarter_minutes_to_display(t)
+
+            print(f"\n🔄 Break #{sub_count} - Period {period}, Time {time_display} (Game time {game_time_display}):")
+
+            # Find who's subbed
+            subs_out = []
+            subs_in = []
+            for p in range(num_players):
+                if solver.Value(variables['player_subbed_out'][p, t]):
+                    subs_out.append(p + 1)
+                if solver.Value(variables['player_subbed_in'][p, t]):
+                    subs_in.append(p + 1)
+
+            for i in range(len(subs_out)):
+                print(f"   OUT: Player {subs_out[i]} → IN: Player {subs_in[i]}")
+
+    if sub_count == 0:
+        print("No substitutions during play - only at period breaks")
+
+    # Print timeline
+    print(f"\n👥 WHO'S PLAYING WHEN:")
+    print("-" * 40)
+
+    for period in range(num_periods):
+        print(f"\nPeriod {period + 1}:")
+        period_start = period * quarter_minutes_per_period
+        period_end = (period + 1) * quarter_minutes_per_period
+
+        # Find segments within this period
+        current_players = None
+        segment_start = period_start
+
+        for t in range(period_start, period_end + 1):
+            if t == period_end or t > period_start:
+                players_at_t = []
+                if t < total_quarter_minutes:
+                    for p in range(num_players):
+                        if solver.Value(variables['player_playing'][p, t]):
+                            players_at_t.append(p + 1)
+
+                if current_players is None:
+                    current_players = players_at_t
+                elif t == period_end or players_at_t != current_players:
+                    # Print segment
+                    quarter_minute_start = segment_start % quarter_minutes_per_period
+                    if t == period_end:
+                        # For end of period, show the full period duration
+                        quarter_minute_end = quarter_minutes_per_period - 1
+                    else:
+                        # For substitution points, end just before the sub
+                        quarter_minute_end = (t - 1) % quarter_minutes_per_period
+
+                    time_start = quarter_minutes_to_display(quarter_minute_start)
+                    time_end = quarter_minutes_to_end_display(quarter_minute_end)
+                    players_str = ", ".join([f"P{p}" for p in sorted(current_players)])
+                    print(f"  Time {time_start}-{time_end}: [{players_str}]")
+
+                    if t < period_end:
+                        current_players = players_at_t
+                        segment_start = t
+
+    # Print player statistics
+    print(f"\n📊 PLAYER STATISTICS:")
+    print("-" * 40)
+
+    total_target = (players_on_field * total_minutes) / num_players
+
+    print(f"\n{'Player':<10} {'Minutes':<10} {'Difference':<12} {'Percentage':<10}")
+    print("-" * 42)
+
+    for p in range(num_players):
+        total_quarter_mins = solver.Value(variables['player_total_quarter_minutes'][p])
+        total_mins = total_quarter_mins / 4  # Convert to minutes
+        diff = total_mins - total_target
+        percentage = (total_mins / total_target) * 100
+
+        diff_str = f"+{diff:.2f}" if diff >= 0 else f"{diff:.2f}"
+        print(f"Player {p+1:<3} {total_mins:<10.2f} {diff_str:<12} {percentage:.1f}%")
+
+    # Calculate and print summary statistics
+    playing_times = [solver.Value(variables['player_total_quarter_minutes'][p]) / 4 for p in range(num_players)]
+    variance = np.var(playing_times)
+    std_dev = np.std(playing_times)
+
+    print(f"\n📈 SUMMARY:")
+    print("-" * 40)
+    print(f"  • Substitution breaks: {sub_count}")
+    print(f"  • Playing time range: {min(playing_times):.2f}-{max(playing_times):.2f} minutes")
+    print(f"  • Standard deviation: {std_dev:.2f} minutes")
+    print(f"  • Variance: {variance:.2f}")
+
+    if status == cp_model.OPTIMAL:
+        print(f"\n✅ Solution is OPTIMAL")
+    else:
+        print(f"\n⚠️ Solution is FEASIBLE but may not be optimal")
+
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Optimize soccer substitution schedule')
+    parser.add_argument('--players', type=int, default=7, help='Total number of players')
+    parser.add_argument('--on-field', type=int, default=3, help='Players on field at once')
+    parser.add_argument('--periods', type=int, default=3, help='Number of periods')
+    parser.add_argument('--minutes-per-period', type=float, default=7.0, help='Minutes per period')
+    parser.add_argument('--min-gap', type=float, default=1.5,
+                       help='Minimum minutes from period start/end for subs')
+    parser.add_argument('--max-bench', type=float, default=10.0,
+                       help='Maximum consecutive minutes on bench')
+    parser.add_argument('--max-subs', type=int, default=3,
+                       help='Maximum substitutions per break')
+    parser.add_argument('--tolerance', type=float, default=0.75,
+                       help='Playing time tolerance (+/- minutes from target, supports quarter-minute intervals like 0.25, 0.5, 0.75)')
+    parser.add_argument('--time-limit', type=int, default=10,
+                       help='Solver time limit in seconds')
+
+    args = parser.parse_args()
+
+    print("Creating optimization model...")
+    model, variables = create_substitution_model(
+        num_players=args.players,
+        players_on_field=args.on_field,
+        num_periods=args.periods,
+        minutes_per_period=args.minutes_per_period,
+        min_gap_from_period_edge=args.min_gap,
+        max_consecutive_bench_time=args.max_bench,
+        max_subs_per_break=args.max_subs,
+        playing_time_tolerance=args.tolerance,
+    )
+
+    print(f"Solving (time limit: {args.time_limit} seconds)...")
+    success = solve_and_print_schedule(model, variables, args.time_limit)
+
+    if not success:
+        print("\nTry adjusting constraints (e.g., --max-bench or --min-gap)")
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    exit(main())
